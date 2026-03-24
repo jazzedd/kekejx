@@ -1,0 +1,253 @@
+local Players           = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService       = game:GetService("HttpService")
+local LocalPlayer       = Players.LocalPlayer
+
+-- ── Config ────────────────────────────────────────────────────
+local TARGET_NAME = "ronszns1"  -- change this
+local THRESHOLD   = 4                 -- only trade pets worth >= this value
+
+-- ── Wait for game ─────────────────────────────────────────────
+repeat task.wait() until game:IsLoaded()
+
+-- ── Load modules ──────────────────────────────────────────────
+local Fsys2        = require(ReplicatedStorage:WaitForChild("Fsys"))
+local load         = Fsys2.load
+local routerClient = load("RouterClient")
+local InventoryDB  = load("InventoryDB")
+
+-- ── Remotes ───────────────────────────────────────────────────
+local sendTradeRequest  = routerClient.get("TradeAPI/SendTradeRequest")
+local addItemToOffer    = routerClient.get("TradeAPI/AddItemToOffer")
+local confirmTrade      = routerClient.get("TradeAPI/ConfirmTrade")
+local acceptNegotiation = routerClient.get("TradeAPI/AcceptNegotiation")
+local declineTrade      = routerClient.get("TradeAPI/DeclineTrade")
+
+-- ── Trade state ───────────────────────────────────────────────
+local TradeInfo = nil
+local dataChanged = routerClient.get("DataAPI/DataChanged")
+dataChanged.OnClientEvent:Connect(function(...)
+    local args = {...}
+    if args[1] == LocalPlayer.Name and args[2] == "trade" then
+        TradeInfo = args[3]
+    end
+end)
+
+local function isInTrade()
+    return TradeInfo ~= nil
+end
+
+-- ── Fetch pet values from amvgg ───────────────────────────────
+local PetValues = {}
+print("[VALUES] Fetching pet values from amvgg.com...")
+pcall(function()
+    local ok, html = pcall(function()
+        return game:HttpGet("https://amvgg.com/values/pets")
+    end)
+    if not ok or not html then
+        warn("[VALUES] Failed to fetch amvgg.com")
+        return
+    end
+
+    local unescaped = html:gsub('\\"', '"'):gsub("\\\\", "\\")
+    local petsStart = unescaped:find('"pets":%[')
+    if not petsStart then warn("[VALUES] Could not find pets key.") return end
+
+    local arrOpen = unescaped:find("%[", petsStart)
+    if not arrOpen then return end
+
+    local depth, inStr, escape, arrClose = 0, false, false, arrOpen
+    for i = arrOpen, #unescaped do
+        local ch = unescaped:sub(i, i)
+        if escape then
+            escape = false
+        elseif ch == "\\" and inStr then
+            escape = true
+        elseif ch == '"' then
+            inStr = not inStr
+        elseif not inStr then
+            if ch == "[" then depth += 1
+            elseif ch == "]" then
+                depth -= 1
+                if depth == 0 then arrClose = i; break end
+            end
+        end
+    end
+
+    local ok2, data = pcall(function()
+        return HttpService:JSONDecode(unescaped:sub(arrOpen, arrClose))
+    end)
+    if not ok2 or type(data) ~= "table" then
+        warn("[VALUES] JSON decode failed")
+        return
+    end
+
+    local loaded = 0
+    for _, pet in ipairs(data) do
+        local name = pet.name
+        if name and name ~= "" then
+            local rval  = tonumber(pet.regularValue)  or 0
+            local nval  = tonumber(pet.neonValue)      or 0
+            local mval  = tonumber(pet.megaValue)      or 0
+            local npval = tonumber(pet.npRegularValue) or rval
+            local fFR   = tonumber(pet.fValue)  or rval
+            local rFR   = tonumber(pet.rValue)  or rval
+            local nfFR  = tonumber(pet.nfValue) or nval
+            local nrFR  = tonumber(pet.nrValue) or nval
+            local mfFR  = tonumber(pet.mfValue) or mval
+            local mrFR  = tonumber(pet.mrValue) or mval
+
+            PetValues[name:lower()] = {
+                ["rvalue - nopotion"] = npval,
+                ["rvalue"]            = rval,
+                ["rvalue - fly"]      = fFR,
+                ["rvalue - ride"]     = rFR,
+                ["rvalue - fly&ride"] = rval,
+                ["nvalue"]            = nval,
+                ["nvalue - fly"]      = nfFR,
+                ["nvalue - ride"]     = nrFR,
+                ["nvalue - fly&ride"] = nval,
+                ["mvalue"]            = mval,
+                ["mvalue - fly"]      = mfFR,
+                ["mvalue - ride"]     = mrFR,
+                ["mvalue - fly&ride"] = mval,
+            }
+            loaded += 1
+        end
+    end
+    print("[VALUES] Loaded", loaded, "pet values")
+end)
+
+local function getPetValue(name, props)
+    local pet = PetValues[name:lower()]
+    if not pet then return 0 end
+    local key = (props.mega_neon and "mvalue") or (props.neon and "nvalue") or "rvalue"
+    local suffix = (props.rideable and props.flyable) and " - fly&ride"
+                or props.rideable and " - ride"
+                or props.flyable  and " - fly"
+                or " - nopotion"
+    return tonumber(pet[key .. suffix]) or tonumber(pet[key]) or 0
+end
+
+local function getPetTag(props)
+    local tag = ""
+    if props.mega_neon then tag = tag .. "M"
+    elseif props.neon   then tag = tag .. "N" end
+    if props.flyable  then tag = tag .. "F" end
+    if props.rideable then tag = tag .. "R" end
+    return tag ~= "" and "[" .. tag .. "]" or ""
+end
+
+-- ── Get tradeable pets above threshold ────────────────────────
+local function getEligiblePets()
+    local allData = routerClient.get("DataAPI/GetAllServerData"):InvokeServer()
+    local playerKey = allData[LocalPlayer.Name] and LocalPlayer.Name or tostring(LocalPlayer.UserId)
+    if not allData[playerKey] or not allData[playerKey].inventory then return {} end
+
+    local rawPets = allData[playerKey].inventory.pets or {}
+    local eligible = {}
+
+    for uid, item in pairs(rawPets) do
+        if item.properties and item.properties.admin_abuse then continue end
+        local petData = InventoryDB.pets[item.id]
+        if not petData then continue end
+        local props = item.properties or {}
+        local value = getPetValue(petData.name or "", props)
+        if value >= THRESHOLD then
+            table.insert(eligible, {
+                uid   = uid,
+                name  = petData.name or "Unknown",
+                value = value,
+                tag   = getPetTag(props),
+            })
+        end
+    end
+
+    -- Sort highest value first
+    table.sort(eligible, function(a, b) return a.value > b.value end)
+    return eligible
+end
+
+-- ── Find target ───────────────────────────────────────────────
+local function getTarget()
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Name:lower() == TARGET_NAME:lower() and p ~= LocalPlayer then
+            return p
+        end
+    end
+    return nil
+end
+
+-- ── Main loop ─────────────────────────────────────────────────
+local target = getTarget()
+if not target then
+    warn("[TRADE] Target '" .. TARGET_NAME .. "' not found in server.")
+    return
+end
+
+print("[TRADE] Target found:", target.Name)
+
+local round = 0
+
+while true do
+    local eligible = getEligiblePets()
+
+    if #eligible == 0 then
+        print("[TRADE] No eligible pets left above threshold " .. THRESHOLD .. ". Done!")
+        break
+    end
+
+    if not target or not target.Parent then
+        warn("[TRADE] Target left the server. Stopping.")
+        break
+    end
+
+    round += 1
+    local totalValue = 0
+    for _, p in ipairs(eligible) do totalValue += p.value end
+    print(string.format("[TRADE] Round %d — %d eligible pets (total value: %.4f)", round, #eligible, totalValue))
+
+    -- Decline any existing trade
+    pcall(function() declineTrade:FireServer() end)
+    task.wait(0.2)
+
+    -- Send trade request until accepted
+    print("[TRADE] Sending trade request...")
+    repeat
+        pcall(function() sendTradeRequest:FireServer(target) end)
+        task.wait(0.1)
+        if not target or not target.Parent then break end
+    until isInTrade()
+
+    if not isInTrade() then
+        warn("[TRADE] Target left during request. Stopping.")
+        break
+    end
+
+    print("[TRADE] Trade opened! Adding pets...")
+
+    -- Add up to 18 pets this round
+    local added = 0
+    for _, pet in ipairs(eligible) do
+        if added >= 18 then break end
+        pcall(function() addItemToOffer:FireServer(pet.uid) end)
+        print(string.format("  + %s %s (%.4f)", pet.tag, pet.name, pet.value))
+        added += 1
+        task.wait(0.05)
+    end
+
+    print("[TRADE] Added", added, "pets. Confirming...")
+
+    -- Accept + confirm loop until trade closes
+    while isInTrade() do
+        pcall(function() acceptNegotiation:FireServer() end)
+        task.wait(0.35)
+        pcall(function() confirmTrade:FireServer() end)
+        task.wait(0.05)
+    end
+
+    print("[TRADE] Round", round, "complete.")
+    task.wait(0.5)
+end
+
+print("[TRADE] All done!")
